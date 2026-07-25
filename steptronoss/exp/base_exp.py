@@ -366,6 +366,31 @@ class MegatronTPConfig(AbstractModelConfig):
     gradient_accumulation_fusion: bool = False
     async_tensor_model_parallel_allreduce: bool = True
 
+    use_te_linear: bool = False
+    """Use NVIDIA Transformer Engine Linear as the local GEMM backend for TP linear layers."""
+
+    use_te_grouped_linear: bool = False
+    """Use NVIDIA Transformer Engine GroupedLinear for routed MoE expert projections."""
+
+    use_te_grouped_swiglu: bool = False
+    """Use Transformer Engine's fused SwiGLU activation between MoE GroupedLinear layers."""
+
+    use_cute_fused_swiglu: bool = False
+    """Route MoE expert fc1+SwiGLU through the custom CuTe DSL fused variable-M grouped
+    kernel (.kernel_dev/src/swiglu_grouped_gemm.py): one tensormap-scheduler launch for all
+    local experts, SwiGLU fused into the epilogue, gate/up emitted for a recompute-free
+    backward. Requires nvidia-cutlass-dsl and the kernel dir on sys.path (or
+    CUTE_SWIGLU_KERNEL_PATH). Hopper sm90, bf16/fp16, ETP=1, no swiglu_limit."""
+
+    use_te_grouped_mlp_fused: bool = False
+    """Route the MoE experts through TE's ops API as
+    ``te.ops.Sequential(GroupedLinear, ScaledSwiGLU, GroupedLinear)`` so the TE fuser can
+    match the grouped-MLP pattern.  NOTE: the fused kernel
+    (``ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8``) is gated to Blackwell (sm100) + MXFP8; on
+    Hopper (sm90, e.g. H200) ``is_supported()`` is False and the sequence falls back to three
+    separate ops (no speedup vs. native BF16).  Kept for Blackwell and for benchmarking; see
+    ``tools/benchmark_te_grouped_mlp_fused.py``."""
+
     distribute_saved_activations: bool = False
 
     def get_tp_kwargs(self) -> dict[str, Any]:
@@ -373,6 +398,7 @@ class MegatronTPConfig(AbstractModelConfig):
             "params_dtype": self.params_dtype,
             "gradient_accumulation_fusion": self.gradient_accumulation_fusion,
             "sequence_parallel_enabled": self.sequence_parallel,
+            "use_te_linear": self.use_te_linear,
         }
 
 

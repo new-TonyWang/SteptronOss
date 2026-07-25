@@ -129,6 +129,29 @@ class GroupedExperts(torch.nn.Module):
         self.num_global_experts = cfg.moe_num_experts
         self.num_local_experts = cfg.moe_num_experts // PM.size_of("EP")
 
+        self.use_te_grouped_linear = cfg.tp_cfg.use_te_grouped_linear
+        self.use_te_grouped_mlp_fused = cfg.tp_cfg.use_te_grouped_mlp_fused
+        self.use_cute_fused_swiglu = getattr(cfg.tp_cfg, "use_cute_fused_swiglu", False)
+        if self.use_cute_fused_swiglu:
+            assert not (self.use_te_grouped_linear or self.use_te_grouped_mlp_fused), (
+                "use_cute_fused_swiglu is mutually exclusive with the TE expert backends"
+            )
+            assert self.swiglu_limit is None, (
+                "use_cute_fused_swiglu does not support clipped SwiGLU (swiglu_limit)"
+            )
+            assert PM.size_of("ETP") == 1, "use_cute_fused_swiglu requires ETP=1"
+        assert not (self.use_te_grouped_linear and self.use_te_grouped_mlp_fused), (
+            "use_te_grouped_linear and use_te_grouped_mlp_fused are mutually exclusive"
+        )
+
+        if self.use_te_grouped_mlp_fused:
+            self._build_te_grouped_mlp_ops()
+            return
+
+        if self.use_te_grouped_linear:
+            self._build_te_grouped_linears()
+            return
+
         self.w1 = torch.nn.Parameter(
             torch.empty(
                 size=(
@@ -155,15 +178,311 @@ class GroupedExperts(torch.nn.Module):
         self.w1.expert_model_parallel = True
         self.w2.expert_model_parallel = True
 
-    def forward(self, x: torch.FloatTensor, token_expert_ids, token_weights):
-        x = routed_grouped_ffn(
-            self.w1,
-            self.w2,
-            self.activation,
-            x,
-            token_expert_ids,
-            token_weights,
+    def _build_te_grouped_linears(self):
+        try:
+            import transformer_engine.pytorch as te
+        except ImportError as exc:
+            raise RuntimeError(
+                "MegatronTPConfig.use_te_grouped_linear=True requires transformer_engine"
+            ) from exc
+
+        etp_size = PM.size_of("ETP")
+        common_kwargs = {
+            "num_gemms": self.num_local_experts,
+            "bias": False,
+            "return_bias": False,
+            "params_dtype": self.cfg.tp_cfg.params_dtype,
+            # ETP communication remains owned by SteptronOSS.  GroupedLinear
+            # only performs the local expert GEMMs on already-sharded shapes.
+            "parallel_mode": None,
+            "tp_size": 1,
+            "device": torch.device("cuda", torch.cuda.current_device()),
+        }
+        self.te_fc1 = te.GroupedLinear(
+            in_features=self.cfg.hidden_size,
+            out_features=self.cfg.moe_hidden_size * 2 // etp_size,
+            name=f"moe_layer_{self.layer_id}_experts_fc1",
+            **common_kwargs,
         )
+        self.te_fc2 = te.GroupedLinear(
+            in_features=self.cfg.moe_hidden_size // etp_size,
+            out_features=self.cfg.hidden_size,
+            name=f"moe_layer_{self.layer_id}_experts_fc2",
+            **common_kwargs,
+        )
+        self.use_te_grouped_swiglu = self.cfg.tp_cfg.use_te_grouped_swiglu
+        if self.use_te_grouped_swiglu:
+            if self.swiglu_limit is not None:
+                logger.warning(
+                    "Layer {} cannot use TE SwiGLU because its clipped SwiGLU "
+                    "semantics differ; falling back to the model activation",
+                    self.layer_id,
+                )
+                self.use_te_grouped_swiglu = False
+            else:
+                self.te_swiglu = te.ops.SwiGLU()
+
+        # Expert parameters are reduced over EDP, not the dense DP group.
+        # TE marks GroupedLinear weights as tensor-parallel even with
+        # parallel_mode=None, so restore the parameter semantics used by the
+        # existing packed w1/w2 implementation.
+        for module in (self.te_fc1, self.te_fc2):
+            for param in module.parameters():
+                param.expert_model_parallel = True
+                param.tensor_model_parallel = False
+
+    def _build_te_grouped_mlp_ops(self):
+        try:
+            import transformer_engine.pytorch as te
+        except ImportError as exc:
+            raise RuntimeError(
+                "MegatronTPConfig.use_te_grouped_mlp_fused=True requires transformer_engine"
+            ) from exc
+        if not hasattr(te, "ops") or not hasattr(te.ops, "Sequential"):
+            raise RuntimeError(
+                "transformer_engine.pytorch.ops.Sequential is unavailable; "
+                "use_te_grouped_mlp_fused needs a TE build with the ops API (>= 2.14)"
+            )
+        if self.swiglu_limit is not None:
+            raise RuntimeError(
+                f"Layer {self.layer_id}: use_te_grouped_mlp_fused cannot honor a clipped "
+                f"SwiGLU (swiglu_limit={self.swiglu_limit}); TE ScaledSwiGLU has no clip."
+            )
+
+        etp_size = PM.size_of("ETP")
+        dtype = self.cfg.tp_cfg.params_dtype
+        device = torch.device("cuda", torch.cuda.current_device())
+        # te.ops.Sequential lets the TE fuser match the grouped-MLP pattern
+        # (GroupedLinear -> ScaledSwiGLU -> GroupedLinear).  On Blackwell (sm100) + MXFP8
+        # this collapses into ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8; on Hopper (sm90) the
+        # fuser falls back to three separate ops (is_supported() is False), so there is no
+        # speedup over native BF16 -- kept for Blackwell / benchmarking.  ETP reduction and
+        # the routing-weight application stay in SteptronOSS (see _forward_te_fused).
+        self.te_mlp = te.ops.Sequential(
+            te.ops.GroupedLinear(
+                self.num_local_experts,
+                self.cfg.hidden_size,
+                self.cfg.moe_hidden_size * 2 // etp_size,
+                bias=False,
+                dtype=dtype,
+                device=device,
+            ),
+            te.ops.ScaledSwiGLU(),
+            te.ops.GroupedLinear(
+                self.num_local_experts,
+                self.cfg.moe_hidden_size // etp_size,
+                self.cfg.hidden_size,
+                bias=False,
+                dtype=dtype,
+                device=device,
+            ),
+        )
+        for param in self.te_mlp.parameters():
+            param.expert_model_parallel = True
+            param.tensor_model_parallel = False
+
+    def _forward_te_fused(self, x, token_expert_ids, token_weights):
+        from steptronoss.model.utils.moe_utils import (
+            histogram,
+            index_compute,
+            moe_scatter,
+            moe_weighted_gather,
+        )
+
+        experts_histogram = histogram(token_expert_ids, self.num_local_experts)
+        if experts_histogram.numel() == 0 or int(experts_histogram.sum().item()) == 0:
+            return x * token_weights.sum()
+
+        scatter_index = index_compute(token_expert_ids, experts_histogram)
+        x = moe_scatter(x, scatter_index)
+        # te.ops.GroupedLinear consumes a per-group token count; te.ops.ScaledSwiGLU consumes
+        # a per-row scale.  SteptronOSS applies the routing weight in moe_weighted_gather (fc2
+        # is linear+bias-free, so end-weighting == activation-weighting), hence a unit scale
+        # here.  A unit scale still lets the Blackwell fused op match this op sequence.
+        m_splits = experts_histogram.to(dtype=torch.int32)
+        unit_scale = x.new_ones(x.shape[0], dtype=torch.float32)
+        x = self.te_mlp(x, m_splits, unit_scale, m_splits)
+        return moe_weighted_gather(x, scatter_index, token_weights)
+
+    @staticmethod
+    def _import_cute_fused_swiglu():
+        try:
+            from fused_swiglu_grouped_autograd import fused_expert_mlp_grouped
+        except ImportError:
+            import os
+            import sys
+
+            kernel_path = os.environ.get("CUTE_SWIGLU_KERNEL_PATH")
+            if not kernel_path:
+                raise RuntimeError(
+                    "use_cute_fused_swiglu=True: put .kernel_dev/src on sys.path or set "
+                    "CUTE_SWIGLU_KERNEL_PATH to the kernel source directory"
+                )
+            sys.path.insert(0, kernel_path)
+            from fused_swiglu_grouped_autograd import fused_expert_mlp_grouped
+        return fused_expert_mlp_grouped
+
+    def _forward_cute(self, x, token_expert_ids, token_weights):
+        from steptronoss.model.utils.moe_utils import (
+            grouped_gemm,
+            histogram,
+            index_compute,
+            moe_scatter,
+            moe_weighted_gather,
+        )
+
+        experts_histogram = histogram(token_expert_ids, self.num_local_experts)
+        if experts_histogram.numel() == 0 or int(experts_histogram.sum().item()) == 0:
+            return x * token_weights.sum()
+
+        fused_expert_mlp_grouped = self._import_cute_fused_swiglu()
+        scatter_index = index_compute(token_expert_ids, experts_histogram)
+        x = moe_scatter(x, scatter_index)
+        # Whole expert MLP (fc1+SwiGLU fused kernel -> fc2 plain-mode kernel) as one
+        # autograd op: two tensormap-scheduler launches, no per-expert loop or torch.cat;
+        # w1/w2 are used packed and in place (tensormaps point into them, zero copies).
+        x = fused_expert_mlp_grouped(x, self.w1, self.w2, experts_histogram)
+        return moe_weighted_gather(x, scatter_index, token_weights)
+
+    def _forward_te(self, x, token_expert_ids, token_weights):
+        from steptronoss.model.utils.moe_utils import (
+            histogram,
+            index_compute,
+            moe_scatter,
+            moe_weighted_gather,
+        )
+
+        experts_histogram = histogram(token_expert_ids, self.num_local_experts)
+        if experts_histogram.numel() == 0 or int(experts_histogram.sum().item()) == 0:
+            return x * token_weights.sum()
+
+        scatter_index = index_compute(token_expert_ids, experts_histogram)
+        x = moe_scatter(x, scatter_index)
+        # TE GroupedLinear expects host-visible Python split sizes.
+        m_splits = experts_histogram.to(device="cpu", dtype=torch.int64).tolist()
+        x = self.te_fc1(x, m_splits)
+        if self.use_te_grouped_swiglu:
+            x = self.te_swiglu(x)
+        else:
+            x = self.activation(x)
+        x = self.te_fc2(x, m_splits)
+        return moe_weighted_gather(x, scatter_index, token_weights)
+
+    def _te_submodule(self, dotted_name):
+        module = self
+        for part in dotted_name.split("."):
+            module = getattr(module, part)
+        return module
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        if self.use_te_grouped_mlp_fused:
+            # Keep the packed Expert checkpoint contract while the TE ops.Sequential owns one
+            # 2-D Parameter per local expert (te_mlp.0.weight{i} / te_mlp.2.weight{i}).
+            for packed_name, module_name in (("w1", "te_mlp.0"), ("w2", "te_mlp.2")):
+                packed = state_dict.pop(prefix + packed_name, None)
+                if packed is not None:
+                    if packed.shape[0] != self.num_local_experts:
+                        error_msgs.append(
+                            f"{prefix + packed_name} has {packed.shape[0]} experts, "
+                            f"expected {self.num_local_experts}"
+                        )
+                    else:
+                        for expert_id, weight in enumerate(packed.unbind(0)):
+                            state_dict[f"{prefix}{module_name}.weight{expert_id}"] = weight
+            for extra_name in ("te_mlp.0", "te_mlp.1", "te_mlp.2"):
+                state_dict.setdefault(
+                    f"{prefix}{extra_name}._extra_state",
+                    self._te_submodule(extra_name).get_extra_state(),
+                )
+        elif self.use_te_grouped_linear:
+            # Keep the existing packed Expert checkpoint contract while TE
+            # owns one 2-D Parameter per local expert internally.
+            for packed_name, module_name in (("w1", "te_fc1"), ("w2", "te_fc2")):
+                packed = state_dict.pop(prefix + packed_name, None)
+                if packed is not None:
+                    if packed.shape[0] != self.num_local_experts:
+                        error_msgs.append(
+                            f"{prefix + packed_name} has {packed.shape[0]} experts, "
+                            f"expected {self.num_local_experts}"
+                        )
+                    else:
+                        for expert_id, weight in enumerate(packed.unbind(0)):
+                            state_dict[f"{prefix}{module_name}.weight{expert_id}"] = weight
+                module = getattr(self, module_name)
+                state_dict.setdefault(f"{prefix}{module_name}._extra_state", module.get_extra_state())
+            if self.use_te_grouped_swiglu:
+                state_dict.setdefault(
+                    f"{prefix}te_swiglu._extra_state",
+                    self.te_swiglu.get_extra_state(),
+                )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    def state_dict(self, *args, **kwargs):
+        state = super().state_dict(*args, **kwargs)
+        if not (self.use_te_grouped_linear or self.use_te_grouped_mlp_fused):
+            return state
+
+        if "prefix" in kwargs:
+            prefix = kwargs["prefix"]
+        elif len(args) >= 2:
+            prefix = args[1]
+        else:
+            prefix = ""
+
+        if self.use_te_grouped_mlp_fused:
+            packed_map = (("w1", "te_mlp.0"), ("w2", "te_mlp.2"))
+            extra_state_names = ("te_mlp.0", "te_mlp.1", "te_mlp.2")
+        else:
+            packed_map = (("w1", "te_fc1"), ("w2", "te_fc2"))
+            extra_state_names = ("te_fc1", "te_fc2") + (
+                ("te_swiglu",) if self.use_te_grouped_swiglu else ()
+            )
+
+        for packed_name, module_name in packed_map:
+            weights = []
+            for expert_id in range(self.num_local_experts):
+                key = f"{prefix}{module_name}.weight{expert_id}"
+                weights.append(state.pop(key))
+            state[prefix + packed_name] = torch.stack(weights, dim=0)
+        # TE's module bookkeeping is reconstructed when loading a packed
+        # checkpoint and should not leak into the native Expert schema.
+        for name in extra_state_names:
+            state.pop(f"{prefix}{name}._extra_state", None)
+        return state
+
+    def forward(self, x: torch.FloatTensor, token_expert_ids, token_weights):
+        if self.use_cute_fused_swiglu:
+            x = self._forward_cute(x, token_expert_ids, token_weights)
+        elif self.use_te_grouped_mlp_fused:
+            x = self._forward_te_fused(x, token_expert_ids, token_weights)
+        elif self.use_te_grouped_linear:
+            x = self._forward_te(x, token_expert_ids, token_weights)
+        else:
+            x = routed_grouped_ffn(
+                self.w1,
+                self.w2,
+                self.activation,
+                x,
+                token_expert_ids,
+                token_weights,
+            )
 
         x = reduce_from_tensor_model_parallel_region(x, group="ETP")
         return x

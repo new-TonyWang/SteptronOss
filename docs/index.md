@@ -44,6 +44,7 @@ cfshow playground/rlvr/qwen3_1p5b_rlvr_math.py
 - `CANNOT_BE_REDIS_SERVER=1` prevents a rank from starting Redis (all ranks set = timeout)
 
 ## Documentation
+- Architecture overview: [ARCHITECTURE](ARCHITECTURE.md)
 - Start here: [LAUNCH_EXPERIMENTS](LAUNCH_EXPERIMENTS.md)
 - Benchmark integration guide (EN): [BENCHMARK_INTEGRATION_GUIDE](BENCHMARK_INTEGRATION_GUIDE.md)
 - Benchmark 接入指南 (ZH): [BENCHMARK_INTEGRATION_GUIDE_ZH](BENCHMARK_INTEGRATION_GUIDE_ZH.md)

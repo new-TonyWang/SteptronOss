@@ -30,6 +30,7 @@ Improve pass:
 - Experiments: `playground/`
 - Tests: `tests/`
 - Docs: `docs/`
+  - Architecture overview and diagrams: `docs/ARCHITECTURE.md`
 
 ### Utilities overview
 

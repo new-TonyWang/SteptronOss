@@ -10,6 +10,7 @@ from steptronoss.utils.general import safediv
 
 from .mappings import (
     copy_to_tensor_model_parallel_region,
+    gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
@@ -23,6 +24,75 @@ try:
     import fused_weight_gradient_mlp_cuda
 except ImportError:
     _grad_accum_fusion_available = False
+
+
+def _build_te_linear(
+    input_size: int,
+    output_size: int,
+    *,
+    params_dtype: torch.dtype,
+    name: str,
+):
+    """Build a Transformer Engine Linear that reuses this module's weight.
+
+    We deliberately instantiate TE with ``parallel_mode=None`` and
+    ``skip_weight_param_allocation=True``.  The surrounding Steptron TP layer
+    still owns the parameter and all TP/SP communication semantics, while TE is
+    only used as the local GEMM backend.  This keeps state_dict names and the
+    existing TP/EP/FSDP bookkeeping unchanged.
+    """
+
+    try:
+        import transformer_engine.pytorch as te
+    except ImportError as exc:
+        raise RuntimeError(
+            "MegatronTPConfig.use_te_linear=True requires transformer_engine to be installed"
+        ) from exc
+
+    kwargs = {
+        "bias": False,
+        "params_dtype": params_dtype,
+        "parallel_mode": None,
+        "return_bias": False,
+        "skip_weight_param_allocation": True,
+        "device": torch.device("cuda", torch.cuda.current_device()),
+        "name": name,
+    }
+    try:
+        return te.Linear(input_size, output_size, **kwargs)
+    except TypeError:
+        # Older TE releases have a slightly smaller constructor surface.
+        kwargs.pop("device", None)
+        try:
+            return te.Linear(input_size, output_size, **kwargs)
+        except TypeError:
+            kwargs.pop("name", None)
+            try:
+                return te.Linear(input_size, output_size, **kwargs)
+            except TypeError:
+                # Some internal/older TE variants do not support external
+                # weight allocation.  We still use TE as the GEMM backend by
+                # binding its ``weight`` parameter to the Steptron-owned shard
+                # below in ``_share_te_linear_weight``.
+                kwargs.pop("skip_weight_param_allocation", None)
+                return te.Linear(input_size, output_size, **kwargs)
+
+
+def _share_te_linear_weight(te_linear: torch.nn.Module, weight: torch.nn.Parameter) -> None:
+    """Make TE Linear use the Steptron-owned TP weight shard when needed."""
+
+    if hasattr(te_linear, "weight"):
+        te_linear.weight = weight
+
+
+def _te_linear_forward(te_linear: torch.nn.Module, input_: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    try:
+        output = te_linear(input_, weight=weight)
+    except TypeError:
+        output = te_linear(input_)
+    if isinstance(output, tuple):
+        output = output[0]
+    return output
 
 _MODEL_PARALLEL_ATTRIBUTE_DEFAULTS = {
     "tensor_model_parallel": False,
@@ -686,6 +756,7 @@ class ColumnParallelLinear(torch.nn.Module):
         params_dtype=torch.float32,
         gradient_accumulation_fusion=False,
         sequence_parallel_enabled: bool = False,
+        use_te_linear: bool = False,
         use_moe: bool = False,
         weight_memory_loc=None,
         tie_word_embeddings_weight: torch.nn.Parameter = None,
@@ -705,6 +776,7 @@ class ColumnParallelLinear(torch.nn.Module):
         self.skip_bias_add = skip_bias_add
         self.use_moe = use_moe
         self.fp32_output = fp32_output
+        self.use_te_linear = use_te_linear and not use_moe and not fp32_output
 
         # Parameters.
         # Note: torch.nn.functional.linear performs XA^T + b and as a result
@@ -738,6 +810,13 @@ class ColumnParallelLinear(torch.nn.Module):
                 self.bias.zero_()
         else:
             self.register_parameter("bias", None)
+
+        if self.use_te_linear and self.bias is not None:
+            warnings.warn(
+                "TE Linear backend is currently enabled only for bias-free ColumnParallelLinear; "
+                "falling back to the native backend for this layer."
+            )
+            self.use_te_linear = False
 
         # Allreduce for non-MoE TP gradients uses attention TP size
         tp_size_for_grads = PM.size_of("TP")
@@ -777,6 +856,15 @@ class ColumnParallelLinear(torch.nn.Module):
             assert not bias
             self.weight.expert_model_parallel = True
 
+        if self.use_te_linear:
+            self.te_linear = _build_te_linear(
+                self.input_size,
+                self.output_size_per_partition,
+                params_dtype=params_dtype,
+                name="ColumnParallelLinear",
+            )
+            _share_te_linear_weight(self.te_linear, self.weight)
+
     def forward(self, input_):
         """Forward of ColumnParallelLinear
 
@@ -789,22 +877,36 @@ class ColumnParallelLinear(torch.nn.Module):
         """
         bias = self.bias if not self.skip_bias_add else None
 
-        if self.async_tensor_model_parallel_allreduce or self.sequence_parallel_enabled:
-            input_parallel = input_
+        if self.use_te_linear:
+            if self.sequence_parallel_enabled:
+                input_parallel = gather_from_sequence_parallel_region(input_)
+            else:
+                # copy_to... is identity in forward and all-reduces dgrad in
+                # backward, preserving ColumnParallelLinear semantics while TE
+                # handles only the local GEMM.
+                input_parallel = copy_to_tensor_model_parallel_region(input_)
+            output_parallel = _te_linear_forward(self.te_linear, input_parallel, self.weight)
         else:
-            input_parallel = copy_to_tensor_model_parallel_region(input_)
-        # Matrix multiply.
-        output_parallel = linear_with_grad_accumulation_and_async_allreduce(
-            input=input_parallel,
-            weight=self.weight,
-            bias=bias,
-            gradient_accumulation_fusion=self.gradient_accumulation_fusion,
-            async_grad_allreduce=self.async_tensor_model_parallel_allreduce,
-            sequence_parallel_enabled=self.sequence_parallel_enabled,
-            is_column_parallel=True,
-            use_moe=self.use_moe,
-            fp32_output=self.fp32_output,
-        )
+            if self.async_tensor_model_parallel_allreduce or self.sequence_parallel_enabled:
+                input_parallel = input_
+            else:
+                input_parallel = copy_to_tensor_model_parallel_region(input_)
+            # Matrix multiply.
+            output_parallel = linear_with_grad_accumulation_and_async_allreduce(
+                input=input_parallel,
+                weight=self.weight,
+                bias=bias,
+                gradient_accumulation_fusion=self.gradient_accumulation_fusion,
+                async_grad_allreduce=self.async_tensor_model_parallel_allreduce,
+                sequence_parallel_enabled=self.sequence_parallel_enabled,
+                is_column_parallel=True,
+                use_moe=self.use_moe,
+                fp32_output=self.fp32_output,
+            )
+
+        if self.use_te_linear and bias is not None:
+            output_parallel = output_parallel + bias
+
         if self.gather_output:
             # All-gather across the partitions.
             assert not self.sequence_parallel_enabled
@@ -863,6 +965,7 @@ class RowParallelLinear(torch.nn.Module):
         params_dtype=torch.float32,
         gradient_accumulation_fusion=False,
         sequence_parallel_enabled: bool = False,
+        use_te_linear: bool = False,
         use_moe: bool = False,
         parallel_output: bool = False,
         custom_pre_recompute_function=None,
@@ -886,6 +989,7 @@ class RowParallelLinear(torch.nn.Module):
         self.use_moe = use_moe
         self.parallel_output = parallel_output
         self.custom_pre_recompute_function = custom_pre_recompute_function
+        self.use_te_linear = use_te_linear and not use_moe
 
         # Parameters.
         # Note: torch.nn.functional.linear performs XA^T + b and as a result
@@ -915,10 +1019,26 @@ class RowParallelLinear(torch.nn.Module):
         else:
             self.register_parameter("bias", None)
 
+        if self.use_te_linear and self.bias is not None:
+            warnings.warn(
+                "TE Linear backend is currently enabled only for bias-free RowParallelLinear; "
+                "falling back to the native backend for this layer."
+            )
+            self.use_te_linear = False
+
         if use_moe or parallel_output:
             assert not bias
             if use_moe:
                 self.weight.expert_model_parallel = True
+
+        if self.use_te_linear:
+            self.te_linear = _build_te_linear(
+                self.input_size_per_partition,
+                self.output_size,
+                params_dtype=params_dtype,
+                name="RowParallelLinear",
+            )
+            _share_te_linear_weight(self.te_linear, self.weight)
 
     def forward(self, input_, custom_pre_recompute_function_input=None):
         """Forward of RowParallelLinear
@@ -938,18 +1058,28 @@ class RowParallelLinear(torch.nn.Module):
             assert not self.sequence_parallel_enabled
             input_parallel = scatter_to_tensor_model_parallel_region(input_)
         # Matrix multiply.
-        output_parallel = linear_with_grad_accumulation_and_async_allreduce(
-            input=input_parallel,
-            weight=self.weight,
-            bias=None,
-            gradient_accumulation_fusion=self.gradient_accumulation_fusion,
-            async_grad_allreduce=False,
-            sequence_parallel_enabled=False,
-            is_column_parallel=False,
-            use_moe=self.use_moe,
-            custom_pre_recompute_function=self.custom_pre_recompute_function,
-            custom_pre_recompute_function_input=custom_pre_recompute_function_input,
-        )
+        if self.use_te_linear:
+            if self.custom_pre_recompute_function is not None:
+                if custom_pre_recompute_function_input is not None:
+                    input_parallel = self.custom_pre_recompute_function(
+                        input_parallel, custom_pre_recompute_function_input
+                    )
+                else:
+                    input_parallel = self.custom_pre_recompute_function(input_parallel)
+            output_parallel = _te_linear_forward(self.te_linear, input_parallel, self.weight)
+        else:
+            output_parallel = linear_with_grad_accumulation_and_async_allreduce(
+                input=input_parallel,
+                weight=self.weight,
+                bias=None,
+                gradient_accumulation_fusion=self.gradient_accumulation_fusion,
+                async_grad_allreduce=False,
+                sequence_parallel_enabled=False,
+                is_column_parallel=False,
+                use_moe=self.use_moe,
+                custom_pre_recompute_function=self.custom_pre_recompute_function,
+                custom_pre_recompute_function_input=custom_pre_recompute_function_input,
+            )
 
         # if enable overlap, the reduce-scatter is already done in the previous op
         if (not self.parallel_output) and (not self.use_moe):
